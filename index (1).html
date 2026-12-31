@@ -1,0 +1,313 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>빅터와 야외러닝</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<style>
+/* 합칠 때: 모든 스타일은 #jog 안에만 적용돼요 */
+body{margin:0}
+#jog{position:fixed;inset:0;overflow:hidden;background:#dcedc8;color:#17301f;font-family:system-ui,sans-serif;text-align:center;z-index:10}
+#jog *{box-sizing:border-box}
+#jog [hidden]{display:none!important}
+#jog-map{position:absolute!important;inset:0}
+#jog-vic{position:absolute;left:0;top:0;transform-origin:0 0;width:150px;height:190px;pointer-events:none;z-index:2;display:none}
+#jog button{font:inherit;font-weight:800;border:0;border-radius:16px;background:#eef3ea;color:#17301f;padding:14px;cursor:pointer;-webkit-tap-highlight-color:transparent}
+#jog button:disabled{opacity:.45}
+#jog button.primary,#jog button[aria-pressed="true"]{background:#2e7d32;color:#fff}
+#jog .card{position:absolute;left:10px;right:10px;max-width:440px;margin:auto;background:#fffffff2;border-radius:22px;padding:14px;box-shadow:0 6px 20px #0003;z-index:3}
+#jog .top{top:calc(10px + env(safe-area-inset-top,0px))}
+#jog .bottom{bottom:calc(34px + env(safe-area-inset-bottom,0px))}
+#jog h1{font-size:1.3rem;margin:0 0 4px}
+#jog p{margin:4px 0;word-break:keep-all}
+#jog .row{display:grid;grid-auto-flow:column;grid-auto-columns:1fr;gap:8px;margin-top:8px}
+#jog .big{font-size:3.6rem;font-weight:800;line-height:1.1;font-variant-numeric:tabular-nums}
+#jog .stats b{display:block;font-size:1.5rem;font-variant-numeric:tabular-nums}
+#jog .stats span{font-size:.8rem}
+#jog-bubble{font-weight:700;min-height:1.4em}
+#jog-view{position:absolute;right:10px;top:calc(120px + env(safe-area-inset-top,0px));z-index:3;box-shadow:0 4px 10px #0003;background:#fff!important}
+#jog label{display:inline-block;margin-top:8px;font-size:.9rem}
+</style>
+</head>
+<body>
+<section id="jog">
+  <div id="jog-map"></div>
+  <canvas id="jog-vic" role="img" aria-label="지도 위를 달리는 빅터"></canvas>
+
+  <div id="jog-head" class="card top">
+    <h1>빅터와 야외러닝</h1>
+    <p id="jog-bubble" aria-live="polite">안녕! 나랑 같이 달려볼까?</p>
+  </div>
+
+  <div id="jog-setup" class="card bottom">
+    <div class="row">
+      <button id="jog-m-sim" aria-pressed="true">시뮬레이션</button>
+      <button id="jog-m-gps" aria-pressed="false">실제 GPS</button>
+    </div>
+    <div id="jog-simopt">
+      <div class="row">
+        <button data-speed="1.4" aria-pressed="false">걷기</button>
+        <button data-speed="2.4" aria-pressed="true">조깅</button>
+        <button data-speed="3.3" aria-pressed="false">달리기</button>
+      </div>
+      <label><input type="checkbox" id="jog-fast"> 5배 빠르게 보기</label>
+      <p><small>지도를 누르면 출발 위치가 바뀌어요</small></p>
+    </div>
+    <label><input type="checkbox" id="jog-voice"> 1km마다 음성 안내</label>
+    <div class="row"><button class="primary" id="jog-start">러닝 시작</button></div>
+  </div>
+
+  <button id="jog-view" hidden>위에서 보기</button>
+
+  <div id="jog-running" class="card bottom" hidden>
+    <div class="big" id="jog-dist">0.00</div>
+    <p>km</p>
+    <div class="row stats">
+      <div><b id="jog-time">00:00</b><span>시간</span></div>
+      <div><b id="jog-pace">-</b><span>현재 페이스 /km</span></div>
+      <div><b id="jog-avg">-</b><span>평균 페이스 /km</span></div>
+    </div>
+    <div class="row">
+      <button id="jog-pause">일시정지</button>
+      <button id="jog-stop" class="primary">끝내기</button>
+    </div>
+  </div>
+
+  <div id="jog-finish" class="card bottom" hidden>
+    <h1>수고했어!</h1>
+    <p id="jog-sum"></p>
+    <div class="row"><button class="primary" id="jog-again">처음으로</button></div>
+  </div>
+</section>
+
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+(()=>{
+const q=id=>document.getElementById('jog-'+id);
+if(!window.maplibregl){q('bubble').textContent='지도를 불러오지 못했어. 인터넷 연결을 확인해 줘.';q('start').disabled=true;return}
+
+/* ── 상태 ── */
+let mode='sim',speed=2.4,state='setup',topView=false;
+let home=[127.1215,37.5207];          // 시뮬레이션 기본 출발점: 서울 올림픽공원 부근
+let pos=home.slice(),shown=home.slice(),head=0,shownHead=0;
+let path=[[]],dist=0,active=0,lastT=0,recent=[],km=0;
+let watch=null,anchor=null,rejects=0,simS=0,lock=null;
+
+/* ── 거리·방향 계산 ── */
+const R=6371000,rad=d=>d*Math.PI/180,deg=r=>r*180/Math.PI;
+function meters(a,b){const x=rad(b[0]-a[0])*Math.cos(rad((a[1]+b[1])/2)),y=rad(b[1]-a[1]);return Math.hypot(x,y)*R}
+function bearing(a,b){const x=rad(b[0]-a[0])*Math.cos(rad((a[1]+b[1])/2)),y=rad(b[1]-a[1]);return(deg(Math.atan2(x,y))+360)%360}
+const turn=(a,b,t)=>a+((((b-a)%360)+540)%360-180)*t;
+
+/* ── 지도: 인터넷 지도를 못 불러와도 빈 배경에서 동작 ── */
+const map=new maplibregl.Map({container:'jog-map',center:home,zoom:16,maxPitch:75,
+  style:{version:8,sources:{},layers:[{id:'bg',type:'background',paint:{'background-color':'#dcedc8'}}]}});
+fetch('https://tiles.openfreemap.org/styles/liberty').then(r=>{if(!r.ok)throw 0;return r.json()})
+  .then(s=>map.setStyle(s,{diff:false}))
+  .catch(()=>q('bubble').textContent='지도 그림을 못 불러왔어. 기록은 그대로 할 수 있어.');
+const routeData=()=>({type:'Feature',geometry:{type:'MultiLineString',coordinates:path.filter(p=>p.length>1)}});
+function drawRoute(){
+  try{
+    const src=map.getSource('jog-route');
+    if(src){src.setData(routeData());return}
+    map.addSource('jog-route',{type:'geojson',data:routeData()});
+    map.addLayer({id:'jog-route',type:'line',source:'jog-route',layout:{'line-cap':'round','line-join':'round'},
+      paint:{'line-color':'#ff5a1f','line-width':7}});
+  }catch(e){}
+}
+map.on('styledata',()=>{if(!map.getSource('jog-route'))drawRoute()});
+map.on('click',e=>{if(state==='setup'&&mode==='sim'){home=[e.lngLat.lng,e.lngLat.lat];pos=home.slice();shown=home.slice()}});
+
+/* ── 3D 빅터 ── */
+let vic=null;
+try{
+  const T=THREE,cv=q('vic'),ren=new T.WebGLRenderer({canvas:cv,alpha:true,antialias:true});
+  ren.setPixelRatio(Math.min(2,devicePixelRatio));ren.setSize(150,190,false);
+  const sc=new T.Scene(),cam=new T.PerspectiveCamera(30,150/190,1,900);
+  cam.up.set(0,0,-1);               // 바로 위에서 봐도 앞쪽이 화면 위
+  sc.add(new T.HemisphereLight(0xffffff,0x80655a,.95));
+  const sun=new T.DirectionalLight(0xffffff,.4);sun.position.set(60,200,150);sc.add(sun);
+  const mat=c=>new T.MeshLambertMaterial({color:c});
+  const skin=mat(0xffc9a3),shirt=mat(0x3f8f22),pants=mat(0x17301f),shoe=mat(0xffffff),hair=mat(0x3b2a20);
+  const ball=new T.SphereGeometry(1,20,16);
+  const blob=(parent,m,x,y,z,sx,sy,sz)=>{const o=new T.Mesh(ball,m);o.position.set(x,y,z);o.scale.set(sx,sy,sz);parent.add(o);return o};
+  const limb=(parent,m,len,r1,r2)=>{const o=new T.Mesh(new T.CylinderGeometry(r1,r2,len,16),m);o.position.y=-len/2;parent.add(o);blob(parent,m,0,0,0,r1,r1,r1);blob(parent,m,0,-len,0,r2,r2,r2)};
+  const joint=(parent,x,y,z)=>{const g=new T.Group();g.position.set(x,y,z);parent.add(g);return g};
+  const shadow=new T.Mesh(new T.CircleGeometry(22,32),new T.MeshBasicMaterial({color:0,transparent:true,opacity:.22}));
+  shadow.rotation.x=-Math.PI/2;sc.add(shadow);
+  const body=new T.Group();sc.add(body);                 // 앞쪽은 -z
+  const hips=joint(body,0,52,0),chest=joint(hips,0,0,0);
+  blob(hips,pants,0,2,0,12,9,9);
+  blob(chest,shirt,0,20,0,15,20,10);
+  blob(chest,skin,0,50,0,11,12,11);
+  blob(chest,hair,0,54,2,11.5,10,11.5);
+  const legs=[],arms=[];
+  for(const d of[-1,1]){
+    const hip=joint(hips,d*7,0,0);limb(hip,pants,26,6.5,5);
+    const knee=joint(hip,0,-26,0);limb(knee,skin,24,4.8,3.2);
+    blob(knee,shoe,0,-25,-4,5,4,9);
+    legs.push({d,hip,knee});
+    const sh=joint(chest,d*17,33,0);limb(sh,shirt,17,5,4);
+    const el=joint(sh,0,-17,0);limb(el,skin,16,3.8,3);
+    arms.push({d,sh,el});
+  }
+  let phase=0;
+  vic={draw(dt,v,yaw,pitch){
+    const e=rad(90-pitch);
+    cam.position.set(0,48+290*Math.sin(e),290*Math.cos(e));cam.lookAt(0,48,0);cam.updateMatrixWorld();
+    const move=Math.min(1,v/1),run=move*Math.min(1,.65+v/10);
+    phase+=dt*Math.PI*(v>0?2.5+v*.1:0);
+    for(const{d,hip,knee}of legs){
+      const p=phase+(d>0?Math.PI:0);
+      hip.rotation.x=move*Math.sin(p)*(.5+.3*run);       // +x 회전 = 다리가 앞(-z)으로
+      knee.rotation.x=-move*Math.max(0,Math.cos(p))*(.7+.8*run);
+    }
+    for(const{d,sh,el}of arms){
+      const p=phase+(d>0?0:Math.PI);
+      sh.rotation.x=move*Math.sin(p)*(.4+.4*run);sh.rotation.z=d*.08;
+      el.rotation.x=.2+move*(.35+1*run);
+    }
+    hips.position.y=52+move*Math.abs(Math.cos(phase))*(1.5+3*run);
+    chest.rotation.x=-.18*run;
+    body.rotation.y=yaw;
+    ren.render(sc,cam);
+    const o=new T.Vector3(0,0,0).project(cam);        // 발 위치(캔버스 좌표)
+    return{x:(o.x+1)*75,y:(1-o.y)*95};
+  }};
+}catch(e){}
+
+/* ── 기록 ── */
+function addPoint(p){
+  const last=path[path.length-1],prev=last[last.length-1];
+  if(prev){const m=meters(prev,p);dist+=m;if(m>.3)head=bearing(prev,p)}
+  last.push(p);pos=p;
+  recent.push({t:active,d:dist});
+  while(recent.length>2&&active-recent[0].t>15)recent.shift();
+  drawRoute();
+}
+const newSegment=()=>{if(path[path.length-1].length)path.push([]);anchor=null;recent=[]};
+
+/* 시뮬레이션: 출발점을 지나는 원형 코스(약 800m). 실제 길을 따라가지는 않아요 */
+function simPoint(s){
+  const r=127,a=s/r,x=r*Math.sin(a),y=r*(1-Math.cos(a));      // 원이라 속도가 일정해요
+  return[home[0]+deg(x/(R*Math.cos(rad(home[1])))),home[1]+deg(y/R)];
+}
+
+function onGps(g){
+  const p=[g.coords.longitude,g.coords.latitude];
+  if(g.coords.accuracy>30){q('bubble').textContent='GPS 신호가 약해. 탁 트인 곳이면 좋아.';return}
+  if(state!=='run'){pos=p;return}
+  if(!anchor){anchor={p,t:g.timestamp};addPoint(p);q('bubble').textContent='신호를 잡았어. 출발!';return}
+  const m=meters(anchor.p,p),s=(g.timestamp-anchor.t)/1000;
+  if(m<4)return;                                      // 제자리 흔들림 무시
+  if(s<=0||m/s>8){if(++rejects>3){newSegment();rejects=0}return}   // 위치가 튄 값 무시
+  rejects=0;anchor={p,t:g.timestamp};addPoint(p);
+}
+function gpsError(e){
+  q('bubble').textContent=e.code===1?'위치 권한이 필요해. 파일로 열었다면 시뮬레이션을 써 줘.':'위치를 찾는 중이야…';
+}
+
+/* ── 표시 ── */
+const clock=s=>{s=Math.floor(s);const h=Math.floor(s/3600),m=Math.floor(s/60)%60,z=n=>String(n).padStart(2,'0');return(h?h+':':'')+z(m)+':'+z(s%60)};
+const pace=(s,m)=>{if(m<20)return'-';const p=Math.round(s/m*1000);return p>1800?'-':Math.floor(p/60)+"'"+String(p%60).padStart(2,'0')+'"'};
+function info(){
+  q('dist').textContent=(dist/1000).toFixed(2);
+  q('time').textContent=clock(active);
+  q('avg').textContent=pace(active,dist);
+  const a=recent[0],b=recent[recent.length-1];
+  q('pace').textContent=a&&b&&active-b.t<8?pace(b.t-a.t,b.d-a.d):'-';
+  if(dist>=(km+1)*1000){
+    km++;const msg=km+'킬로미터 달성! 잘하고 있어.';q('bubble').textContent=msg;
+    if(q('voice').checked&&window.speechSynthesis){const u=new SpeechSynthesisUtterance(msg);u.lang='ko-KR';speechSynthesis.speak(u)}
+  }
+}
+
+/* ── 매 화면 갱신 ── */
+function frame(now){
+  const dt=Math.min(.1,(now-lastT)/1000)||0,real=(now-lastT)/1000||0;lastT=now;
+  if(state==='run'){
+    const rate=mode==='sim'&&q('fast').checked?5:1,step=Math.min(real,2)*rate;
+    active+=mode==='gps'?real:step;
+    if(mode==='sim'){
+      simS+=speed*step;
+      const p=simPoint(simS),last=path[path.length-1],prev=last[last.length-1];
+      if(!prev||meters(prev,p)>=3)addPoint(p);
+    }
+    info();
+  }
+  const k=1-Math.exp(-dt*4);
+  shown=[shown[0]+(pos[0]-shown[0])*k,shown[1]+(pos[1]-shown[1])*k];
+  shownHead=turn(shownHead,head,1-Math.exp(-dt*2.5));
+  if(state!=='finish'){
+    const h=innerHeight;
+    if(state!=='setup'||mode==='gps')
+      map.jumpTo(topView?{center:shown,zoom:17.5,pitch:0,bearing:0,padding:{top:0,bottom:h*.25,left:0,right:0}}
+                        :{center:shown,zoom:18.3,pitch:65,bearing:shownHead,padding:{top:h*.2,bottom:h*.1,left:0,right:0}});
+    if(vic){
+      const s=map.project(shown),cv=q('vic');
+      cv.style.display='block';
+      const moving=state==='run'&&(mode==='sim'||(recent.length>1&&active-recent[recent.length-1].t<4));
+      let v=0;
+      if(moving){const a=recent[0],b=recent[recent.length-1];v=mode==='sim'?speed:(b.d-a.d)/Math.max(1,b.t-a.t)}
+      const a0=vic.draw(dt,v,-rad(shownHead-map.getBearing()),map.getPitch());
+      // 지도 확대 정도에 맞춰 크기 조절
+      const k2=(topView?.75:.55)*Math.min(1.2,Math.max(.7,Math.pow(2,(map.getZoom()-(topView?17.5:18.3))/2)));
+      cv.style.transform=`translate(${s.x-a0.x*k2}px,${s.y-a0.y*k2}px) scale(${k2})`;
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(t=>{lastT=t;frame(t)});
+
+/* ── 버튼 ── */
+const press=(list,on)=>list.forEach(b=>b.setAttribute('aria-pressed',b===on));
+function setMode(m){
+  mode=m;press([q('m-sim'),q('m-gps')],q('m-'+m));q('simopt').hidden=m!=='sim';
+  if(watch!=null){navigator.geolocation.clearWatch(watch);watch=null}
+  if(m==='gps'){
+    if(!navigator.geolocation){q('bubble').textContent='이 화면에서는 위치를 쓸 수 없어.';return}
+    q('bubble').textContent='위치를 찾는 중이야…';
+    watch=navigator.geolocation.watchPosition(onGps,gpsError,{enableHighAccuracy:true,maximumAge:0});
+  }else{pos=home.slice();shown=home.slice();q('bubble').textContent='시뮬레이션으로 미리 달려보자!'}
+}
+q('m-sim').onclick=()=>setMode('sim');
+q('m-gps').onclick=()=>setMode('gps');
+const speeds=[...document.querySelectorAll('#jog [data-speed]')];
+speeds.forEach(b=>b.onclick=()=>{speed=+b.dataset.speed;press(speeds,b)});
+
+async function awake(){try{lock=await navigator.wakeLock.request('screen')}catch(e){}}
+function show(s){
+  state=s;q('setup').hidden=s!=='setup';q('running').hidden=!(s==='run'||s==='pause');
+  q('finish').hidden=s!=='finish';q('view').hidden=q('running').hidden;
+}
+q('start').onclick=()=>{
+  path=[[]];dist=active=km=simS=0;recent=[];anchor=null;rejects=0;head=shownHead=mode==='sim'?90:head;
+  drawRoute();show('run');awake();q('pause').textContent='일시정지';
+  q('bubble').textContent=mode==='sim'?'출발! 처음엔 천천히 가자.':'GPS 신호를 기다리는 중이야…';
+};
+q('pause').onclick=()=>{
+  if(state==='run'){show('pause');newSegment();q('pause').textContent='이어하기';q('bubble').textContent='잠깐 숨 고르자.'}
+  else{show('run');awake();q('pause').textContent='일시정지';q('bubble').textContent='다시 가보자!'}
+};
+q('stop').onclick=()=>{
+  show('finish');q('vic').style.display='none';try{lock&&lock.release()}catch(e){}
+  q('sum').textContent=`${(dist/1000).toFixed(2)}km · ${clock(active)} · 평균 페이스 ${pace(active,dist)}`;
+  q('bubble').textContent='달린 길을 확인해 봐.';
+  const pts=path.flat();
+  if(pts.length>1){
+    const b=pts.reduce((b,p)=>b.extend(p),new maplibregl.LngLatBounds(pts[0],pts[0]));
+    map.jumpTo({pitch:0,bearing:0,padding:{top:0,bottom:0,left:0,right:0}});
+    map.fitBounds(b,{padding:{top:140,bottom:250,left:40,right:40},duration:600});
+  }
+};
+q('again').onclick=()=>{path=[[]];drawRoute();show('setup');setMode(mode)};
+q('view').onclick=()=>{topView=!topView;q('view').textContent=topView?'3인칭 보기':'위에서 보기'};
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&state==='run'){awake();if(mode==='gps')newSegment()}
+});
+})();
+</script>
+</body>
+</html>
